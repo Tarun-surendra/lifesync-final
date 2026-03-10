@@ -1,0 +1,156 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# LifeSync AI — ConfigMaps & Secrets
+# k8s/config.yaml
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Namespace ─────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lifesync
+  labels:
+    name: lifesync
+
+---
+# ── Main ConfigMap ─────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lifesync-config
+  namespace: lifesync
+data:
+  # Redis
+  redis.host: "lifesync-redis"
+  redis.port: "6379"
+
+  # JWT
+  jwt.expiration-ms:         "900000"       # 15 minutes
+  jwt.refresh-expiration-ms: "604800000"    # 7 days
+
+  # Frontend
+  frontend.api-url: "https://api.lifesync.app"
+
+  # Scoring Engine Config
+  scoring.health.cache-ttl-seconds:       "300"
+  scoring.productivity.cache-ttl-seconds: "300"
+  scoring.mood.cache-ttl-seconds:         "300"
+
+  # Pagination
+  api.default-page-size: "20"
+  api.max-page-size:     "100"
+
+  # CORS
+  api.cors.allowed-origins: "https://lifesync.app,https://www.lifesync.app"
+
+---
+# ── DB Secret (values populated by external-secrets or sealed-secrets) ─────────
+# ⚠️  Do NOT commit real credentials. Use SealedSecret or ExternalSecret in prod.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: lifesync-db-secret
+  namespace: lifesync
+type: Opaque
+# Values are base64-encoded placeholders — replace via CI/CD or secret manager
+stringData:
+  datasource-url: "jdbc:postgresql://lifesync-postgres:5432/lifesync_db"
+  username:       "REPLACE_WITH_SEALED_SECRET"
+  password:       "REPLACE_WITH_SEALED_SECRET"
+
+---
+# ── JWT Secret ─────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Secret
+metadata:
+  name: lifesync-jwt-secret
+  namespace: lifesync
+type: Opaque
+stringData:
+  jwt-secret: "REPLACE_WITH_SEALED_SECRET_MIN_256_BIT"
+
+---
+# ── ServiceAccount ─────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: lifesync-backend-sa
+  namespace: lifesync
+  labels:
+    app: lifesync-backend
+
+---
+# ── PodDisruptionBudget ────────────────────────────────────────────────────────
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: lifesync-backend-pdb
+  namespace: lifesync
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: lifesync-backend
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: lifesync-frontend-pdb
+  namespace: lifesync
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: lifesync-frontend
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# Redis Deployment (in-cluster for dev/staging — use Redis Cloud in prod)
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lifesync-redis
+  namespace: lifesync
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lifesync-redis
+  template:
+    metadata:
+      labels:
+        app: lifesync-redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          ports:
+            - containerPort: 6379
+          args: ["--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+          resources:
+            requests:
+              cpu:    "100m"
+              memory: "128Mi"
+            limits:
+              cpu:    "500m"
+              memory: "320Mi"
+          livenessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 10
+            periodSeconds:       10
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lifesync-redis
+  namespace: lifesync
+spec:
+  type:     ClusterIP
+  selector:
+    app: lifesync-redis
+  ports:
+    - port:       6379
+      targetPort: 6379

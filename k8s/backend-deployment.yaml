@@ -1,0 +1,183 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# LifeSync AI — Kubernetes Manifests
+# k8s/backend-deployment.yaml
+# ─────────────────────────────────────────────────────────────────────────────
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lifesync-backend
+  namespace: lifesync
+  labels:
+    app: lifesync-backend
+    tier: backend
+    version: "1.0.0"
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: lifesync-backend
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0          # zero-downtime deploys
+  template:
+    metadata:
+      labels:
+        app: lifesync-backend
+        tier: backend
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "8080"
+        prometheus.io/path:   "/actuator/prometheus"
+    spec:
+      serviceAccountName: lifesync-backend-sa
+      securityContext:
+        runAsNonRoot: true
+        runAsUser:    1000
+        fsGroup:      2000
+      containers:
+        - name: lifesync-backend
+          image: ghcr.io/lifesync/backend:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            # ── Database ─────────────────────────────────────────────────────
+            - name: SPRING_DATASOURCE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: lifesync-db-secret
+                  key:  datasource-url
+            - name: SPRING_DATASOURCE_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: lifesync-db-secret
+                  key:  username
+            - name: SPRING_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: lifesync-db-secret
+                  key:  password
+            # ── Redis ────────────────────────────────────────────────────────
+            - name: SPRING_REDIS_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: lifesync-config
+                  key:  redis.host
+            - name: SPRING_REDIS_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: lifesync-config
+                  key:  redis.port
+            # ── JWT ──────────────────────────────────────────────────────────
+            - name: LIFESYNC_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: lifesync-jwt-secret
+                  key:  jwt-secret
+            - name: LIFESYNC_JWT_EXPIRATION_MS
+              valueFrom:
+                configMapKeyRef:
+                  name: lifesync-config
+                  key:  jwt.expiration-ms
+            # ── App Config ───────────────────────────────────────────────────
+            - name: SPRING_PROFILES_ACTIVE
+              value: "production"
+            - name: SERVER_PORT
+              value: "8080"
+            - name: JAVA_OPTS
+              value: "-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -Djava.security.egd=file:/dev/./urandom"
+          resources:
+            requests:
+              cpu:    "500m"
+              memory: "512Mi"
+            limits:
+              cpu:    "2000m"
+              memory: "1Gi"
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds:       15
+            failureThreshold:    3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds:       10
+            failureThreshold:    3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]   # drain in-flight requests
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      topologySpreadConstraints:
+        - maxSkew:           1
+          topologyKey:       kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: lifesync-backend
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# Backend Service
+# ─────────────────────────────────────────────────────────────────────────────
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: lifesync-backend
+  namespace: lifesync
+  labels:
+    app: lifesync-backend
+spec:
+  type:     ClusterIP
+  selector:
+    app: lifesync-backend
+  ports:
+    - protocol:   TCP
+      port:       80
+      targetPort: 8080
+      name:       http
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# HorizontalPodAutoscaler
+# ─────────────────────────────────────────────────────────────────────────────
+
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: lifesync-backend-hpa
+  namespace: lifesync
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind:       Deployment
+    name:       lifesync-backend
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type:               Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type:               Utilization
+          averageUtilization: 80
